@@ -15,6 +15,8 @@ class Settings:
     # Embeddings / reranker
     HF_TOKEN: str = os.getenv("HF_TOKEN", "")
 
+    JINA_API_KEY: str = os.getenv("JINA_API_KEY", "")
+
     # Vector DB
     QDRANT_URL: str = os.getenv("QDRANT_URL", "")
     QDRANT_API_KEY: str = os.getenv("QDRANT_API_KEY", "")

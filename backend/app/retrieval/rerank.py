@@ -1,63 +1,79 @@
 """
-Cross-encoder reranking — the final precision pass on the fused RRF results.
+Cross-encoder reranking via HuggingFace Inference API.
+No local model download — just an HTTP call to HF.
 
-Why this step exists:
-Embedding search (Step 4) encodes the query and each chunk SEPARATELY,
-then compares vectors with cosine similarity. This is fast (works on
-thousands of chunks) but loses nuance — e.g. it can't tell that
-"how does auth work" and "remove authentication" are about the same
-topic but opposite intent.
-
-A cross-encoder instead feeds (query, chunk) together into one model in
-a single forward pass, so it can directly reason about how well they
-match. This is much more accurate but far slower — way too slow to run
-on an entire codebase. So the pipeline is:
-
-  1. Hybrid search (semantic + BM25 + RRF) -> cheap, broad, gets top ~10-15
-  2. Cross-encoder reranks just those ~10-15 -> expensive but precise, final top-k
-
-Model: cross-encoder/ms-marco-MiniLM-L-6-v2 (same family used in the
-original project's resume bullet — small, fast, well-proven for this).
+Model: cross-encoder/ms-marco-MiniLM-L-6-v2
+HF text-classification endpoint returns a relevance score per (query, passage) pair.
 """
-from sentence_transformers import CrossEncoder
+import requests
 
 from app.config import settings
 
-MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+RERANK_MODEL = "jina-reranker-m0"
+JINA_API_URL = "https://api.jina.ai/v1/rerank"
 
-_reranker: CrossEncoder | None = None
 
+def _jina_rerank_scores(query: str, passages: list[str]) -> list[float]:
+    """
+    Calls Jina AI Reranker API and returns one relevance score per passage.
+    """
 
-def get_reranker() -> CrossEncoder:
-    global _reranker
-    if _reranker is None:
-        _reranker = CrossEncoder(MODEL_NAME, token=settings.HF_TOKEN or None)
-    return _reranker
+    headers = {
+        "Authorization": f"Bearer {settings.JINA_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    payload = {
+        "model": RERANK_MODEL,
+        "query": query,
+        "documents": passages,
+        "top_n": len(passages),
+    }
+
+    response = requests.post(
+        JINA_API_URL,
+        headers=headers,
+        json=payload,
+        timeout=60,
+    )
+
+    response.raise_for_status()
+    print(response.json())
+
+    data = response.json()
+
+    # Jina returns results sorted by relevance.
+    # Create a score list in the original passage order.
+    scores = [0.0] * len(passages)
+
+    for item in data["results"]:
+        scores[item["index"]] = item["relevance_score"]
+
+    return scores
 
 
 def rerank(query: str, candidates: list[dict], top_k: int = 5) -> list[dict]:
     """
-    Takes the fused RRF candidates (already a short list, ~10-15 items)
-    and re-scores them with the cross-encoder. Returns the top_k, each
-    annotated with a 'rerank_score'.
-
-    candidates: list of dicts as returned by reciprocal_rank_fusion(),
-    each must have a "code" field (the text we score against the query).
+    Re-scores fused RRF candidates with the cross-encoder via HF API.
+    Returns top_k candidates sorted by rerank_score descending.
     """
     if not candidates:
         return []
 
-    model = get_reranker()
-    pairs = [(query, c["code"]) for c in candidates]
-    scores = model.predict(pairs)
+    passages = [c["code"] for c in candidates]
 
-    scored = list(zip(candidates, scores))
-    scored.sort(key=lambda pair: pair[1], reverse=True)
+    try:
+        scores = _jina_rerank_scores(query, passages)
+        print(scores)
+    except Exception as e:
+        print(f"Jina rerank failed: {e}")
+        # if HF reranking fails (rate limit, model loading, etc.),
+        # fall back to returning candidates in their existing RRF order
+        return [dict(c) for c in candidates[:top_k]]
 
-    reranked = []
-    for candidate, score in scored[:top_k]:
-        item = dict(candidate)
-        item["rerank_score"] = float(score)
-        reranked.append(item)
+    scored = sorted(zip(candidates, scores), key=lambda pair: pair[1], reverse=True)
 
-    return reranked
+    return [
+        {**candidate, "rerank_score": float(score)}
+        for candidate, score in scored[:top_k]
+    ]

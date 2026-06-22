@@ -6,7 +6,7 @@ tree-sitter-python==0.25.0
 tree-sitter-javascript==0.25.0
 tree-sitter-typescript==0.23.2
 qdrant-client==1.18.0
-sentence-transformers==5.6.0
+requests==2.32.3
 rank-bm25==0.2.2
 sqlalchemy==2.0.51
 psycopg2-binary==2.9.12
